@@ -494,4 +494,138 @@ def reg_cmds(bot: GroupFinderBot):
         c["tags"] = [x for x in c["tags"] if x.lower() != tag.strip().lower()]
         save_db()
         if len(c["tags"]) == before:
-            return await i.response.send_message(f"❌ Ta
+            return await i.response.send_message(f"❌ Tag `{tag}` not found.", ephemeral=True)
+        await i.response.send_message(f"🗑️ Removed tag **`{tag}`**.", ephemeral=True)
+
+    @bot.tree.command(name="list_tags", description="View all active military search tags & scanner stats")
+    async def s_list(i: discord.Interaction):
+        c = gcfg(i.guild.id)
+        tags_str = ", ".join(f"`{t}`" for t in c["tags"]) or "*None — use /add_tag_pack!*"
+        emb = discord.Embed(
+            title="🏷️ Active Group Finder Tags & Status",
+            description=(
+                f"🔄 **Auto-Scan (Every 10m):** `{'ON 🟢' if c['autoscan'] else 'OFF 🔴'}`\n"
+                f"📊 **Total Scans:** `{c['total_scans']}` • 🪖 **Total Found:** `{c['total_found']}`\n"
+                f"👥 **Min Members:** `{c['min_members']}`\n\n"
+                f"**Active Tags (`{len(c['tags'])}/40`):**\n{tags_str}"
+            ),
+            color=discord.Color.blurple(),
+        )
+        await i.response.send_message(embed=emb, ephemeral=True)
+
+    @bot.tree.command(name="scan_divisions", description="Check ALL allied divisions of a main Roblox Group ID for claimable groups!")
+    async def s_divs(i: discord.Interaction, group_id: int):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        await i.response.send_message(
+            f"🦅 **Scanning all allied divisions of Roblox Group `{group_id}`...**\n"
+            f"*Checking live ownership & lock status politely (please wait a few seconds)...*",
+            ephemeral=True,
+        )
+        res = await run_division_scan(i.guild, group_id, fallback_ch=i.channel)
+        await i.followup.send(
+            f"✅ **Division Scan Complete for Group `{group_id}`!**\n"
+            f"🤝 **Allied Divisions Checked:** `{res['allies']}`\n"
+            f"🪖 **Claimable Divisions Found:** `{res['found']}` *(Alerts & logs posted!)*",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="scan_now", description="Run a live tag scan right now across all saved military tags")
+    async def s_now(i: discord.Interaction, recheck_already_logged: bool = False):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        if i.guild.id in bot._scanning:
+            return await i.response.send_message("⏳ A scan is already running for this server!", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if not c["tags"]:
+            return await i.response.send_message("⚠️ Add at least one tag first using `/add_tag_pack` or `/add_tag`!", ephemeral=True)
+        await i.response.send_message(
+            f"🔎 **Scanning `{len(c['tags'])}` military tag(s)...**\n"
+            f"*Results will post to your Alerts channel and full details to your Logs channel!*",
+            ephemeral=True,
+        )
+        bot._scanning.add(i.guild.id)
+        try:
+            res = await run_tag_scan(i.guild, fallback_ch=i.channel, force_recheck=recheck_already_logged)
+        finally:
+            bot._scanning.discard(i.guild.id)
+        await i.followup.send(
+            f"✅ **Tag Scan Finished!** Inspected **`{res['checked']}`** public groups and found **`{res['found']}`** new claimable group(s)!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="toggle_autoscan", description="Turn 10-minute background auto-scanning ON or OFF")
+    async def s_auto(i: discord.Interaction, enabled: bool):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if enabled and not c.get("alert_ch"):
+            return await i.response.send_message("⚠️ Run `/finder_setup` first so the bot knows where to post alerts!", ephemeral=True)
+        c["autoscan"] = enabled
+        save_db()
+        await i.response.send_message(
+            f"{'🟢 **Auto-Scanner ENABLED!** Checking your tags every 10 minutes.' if enabled else '🔴 **Auto-Scanner PAUSED.**'}",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="check_group", description="Check whether any single Roblox Group ID is currently claimable")
+    async def s_chk(i: discord.Interaction, group_id: int):
+        await i.response.defer(ephemeral=True)
+        async with aiohttp.ClientSession() as session:
+            details = await roblox_get_group(session, group_id)
+            if not details or not details.get("id"):
+                return await i.followup.send(f"❌ Group `{group_id}` not found.", ephemeral=True)
+            icon = await roblox_get_group_icon(session, group_id)
+        owner = details.get("owner")
+        owner_str = f"`{owner.get('username')}`" if isinstance(owner, dict) else "`None (Unowned)`"
+        claim = is_claimable(details, 0)
+        emb = discord.Embed(
+            title=f"{'🟢 CLAIMABLE' if claim else '🔴 NOT CLAIMABLE'} — {details.get('name')}",
+            description=(
+                f"🆔 **ID:** `{group_id}` • 👥 **Members:** `{details.get('memberCount', 0):,}`\n"
+                f"👑 **Owner:** {owner_str}\n"
+                f"🚪 **Public Entry:** `{details.get('publicEntryAllowed')}` • 🔒 **Locked:** `{details.get('isLocked', False)}`"
+            ),
+            color=discord.Color.brand_green() if claim else discord.Color.red(),
+        )
+        if icon:
+            emb.set_thumbnail(url=icon)
+        await i.followup.send(embed=emb, view=GroupLinkView(group_id), ephemeral=True)
+
+
+# =====================================================================
+# 6. MAIN ENTRYPOINT (24/7 + 429 AUTO-RETRY)
+# =====================================================================
+async def main():
+    global BOT_STATUS
+    await run_web()
+    asyncio.create_task(self_ping())
+    if not TOKEN:
+        BOT_STATUS = "MISSING BOT_TOKEN"
+        print("❌ ERROR: Add BOT_TOKEN in Environment Variables!")
+        while True:
+            await asyncio.sleep(3600)
+    w = 90
+    while True:
+        bot = GroupFinderBot()
+        reg_cmds(bot)
+        try:
+            await bot.start(TOKEN)
+            break
+        except discord.HTTPException as e:
+            await bot.close()
+            if e.status == 429:
+                BOT_STATUS = f"429 wait {w}s"
+                await asyncio.sleep(w)
+                w = min(w + 60, 300)
+            else:
+                await asyncio.sleep(60)
+        except Exception as e:
+            await bot.close()
+            BOT_STATUS = f"Retry ({type(e).__name__})"
+            await asyncio.sleep(60)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
