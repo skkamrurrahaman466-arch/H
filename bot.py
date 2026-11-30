@@ -878,4 +878,110 @@ def reg_cmds(bot: GroupFinderBot):
 
     @bot.tree.command(name="remove_tag", description="Remove a search tag (or type ALL to clear all tags)")
     async def s_remt(i: discord.Interaction, tag: str):
-        if not 
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if tag.strip().upper() == "ALL":
+            c["tags"] = []
+            save_db()
+            return await i.response.send_message("🗑️ Cleared all search tags.", ephemeral=True)
+        before = len(c["tags"])
+        c["tags"] = [x for x in c["tags"] if x.lower() != tag.strip().lower()]
+        save_db()
+        if len(c["tags"]) == before:
+            return await i.response.send_message(f"❌ Tag `{tag}` not found.", ephemeral=True)
+        await i.response.send_message(f"🗑️ Removed tag **`{tag}`**.", ephemeral=True)
+
+    @bot.tree.command(name="list_tags", description="View all active search tags & settings")
+    async def s_list(i: discord.Interaction):
+        c = gcfg(i.guild.id)
+        tags_str = ", ".join(f"`{t}`" for t in c["tags"]) or "*None — use /load_military_divisions!*"
+        emb = discord.Embed(
+            title="🏷️ Active 6-Gate Finder Tags",
+            description=(
+                f"⚡ **6-Gate Engine:** `{'RUNNING 🟢' if c.get('gates_enabled') else 'OFF 🔴'}`\n"
+                f"🎖️ **Division-Only Filter:** `{'ON 🟢' if c.get('only_divisions', True) else 'OFF 🔴'}` • 👥 **Min Members:** `{c['min_members']}`\n\n"
+                f"**Active Tags (`{len(c['tags'])}/{MAX_TAGS}`):**\n{tags_str[:1800]}"
+            ),
+            color=discord.Color.blurple(),
+        )
+        await i.response.send_message(embed=emb, ephemeral=True)
+
+    @bot.tree.command(name="scan_divisions", description="Instantly batch-check ALL allied divisions of a main Roblox Group ID!")
+    async def s_divs(i: discord.Interaction, group_id: int):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if group_id not in c.setdefault("watch_groups", []):
+            c["watch_groups"].append(group_id)
+            save_db()
+        await i.response.send_message(f"🦅 **Batch-scanning all allied divisions of Group `{group_id}`...**", ephemeral=True)
+        res = await run_division_scan(i.guild, group_id, fallback_ch=i.channel)
+        await i.followup.send(
+            f"✅ **Division Scan Complete for `{group_id}`!** Checked **`{res['allies']}`** allied divisions — Found **`{res['found']}`** claimable!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="check_group", description="Check whether any single Roblox Group ID is currently claimable")
+    async def s_chk(i: discord.Interaction, group_id: int):
+        await i.response.defer(ephemeral=True)
+        client = TurboRobloxClient()
+        async with aiohttp.ClientSession() as session:
+            details = await client.get_group_v1(session, group_id)
+            if not details or not details.get("id"):
+                return await i.followup.send(f"❌ Group `{group_id}` not found.", ephemeral=True)
+            icon = await client.get_icon(session, group_id)
+        owner = details.get("owner")
+        owner_str = f"`{owner.get('username')}`" if isinstance(owner, dict) else "`None (Unowned)`"
+        claim = is_claimable(details, 0)
+        div = detect_division_type(details.get("name", ""), details.get("description", "")) or "General Group"
+        emb = discord.Embed(
+            title=f"{'🟢 CLAIMABLE' if claim else '🔴 NOT CLAIMABLE'} — {details.get('name')}",
+            description=(
+                f"🆔 **ID:** `{group_id}` • 🎖️ **Type:** `{div}` • 👥 **Members:** `{details.get('memberCount', 0):,}`\n"
+                f"👑 **Owner:** {owner_str}\n"
+                f"🚪 **Public Entry:** `{details.get('publicEntryAllowed')}` • 🔒 **Locked:** `{details.get('isLocked', False)}`"
+            ),
+            color=discord.Color.brand_green() if claim else discord.Color.red(),
+        )
+        if icon:
+            emb.set_thumbnail(url=icon)
+        await i.followup.send(embed=emb, view=GroupLinkView(group_id), ephemeral=True)
+
+
+# =====================================================================
+# 8. MAIN ENTRYPOINT (24/7 + 429 AUTO-RETRY)
+# =====================================================================
+async def main():
+    global BOT_STATUS
+    await run_web()
+    asyncio.create_task(self_ping())
+    if not TOKEN:
+        BOT_STATUS = "MISSING BOT_TOKEN"
+        print("❌ ERROR: Add BOT_TOKEN in Environment Variables!")
+        while True:
+            await asyncio.sleep(3600)
+    w = 90
+    while True:
+        bot = GroupFinderBot()
+        reg_cmds(bot)
+        try:
+            await bot.start(TOKEN)
+            break
+        except discord.HTTPException as e:
+            await bot.close()
+            if e.status == 429:
+                BOT_STATUS = f"429 wait {w}s"
+                await asyncio.sleep(w)
+                w = min(w + 60, 300)
+            else:
+                await asyncio.sleep(60)
+        except Exception as e:
+            await bot.close()
+            BOT_STATUS = f"Retry ({type(e).__name__})"
+            await asyncio.sleep(60)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
