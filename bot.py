@@ -480,4 +480,402 @@ class SixGateEngine:
 
             # Pick a random starting point & sweep 10 consecutive batches (1,000 groups per burst)
             base = random.randint(lo, max(lo, hi - 1000))
-            for step
+            for step in range(10):
+                if not self.running:
+                    break
+                start_id = base + (step * 100)
+                batch_ids = list(range(start_id, start_id + 100))
+                self.gate_state[gate_name] = f"Batch IDs {start_id:,}–{start_id+99:,}"
+
+                rows = await self.client.batch_get_groups(session, batch_ids)
+                self.checked_count += len(batch_ids)
+
+                for row in rows:
+                    gid = int(row.get("id", 0))
+                    if not gid:
+                        continue
+                    badge = detect_division_type(row.get("name", ""), row.get("description", ""))
+                    if row.get("owner") is None:
+                        if only_divs and not badge:
+                            continue
+                        self.unowned_spotted += 1
+                        self._queue_candidate(gid, f"{gate_name} (ID Batch)", badge or "Open Unowned Group")
+                    elif badge and random.random() < 0.08:
+                        # Occasionally spider allies of active military groups discovered in ID sweeps
+                        self._queue_ally_root(gid)
+
+                await asyncio.sleep(0.40)
+
+    async def _verify_and_ally_gate(self, session: aiohttp.ClientSession) -> None:
+        """Gate 6: Confirms unowned candidates via /v1/groups, spiders allies & fires instant Discord alerts."""
+        gate_name = "Gate 6"
+        for wg in gcfg(self.guild.id).get("watch_groups", []):
+            self._queue_ally_root(int(wg))
+
+        while self.running:
+            c = gcfg(self.guild.id)
+            min_m = int(c.get("min_members", 1))
+            only_divs = bool(c.get("only_divisions", True))
+
+            # Priority 1: Confirm and alert unowned candidates immediately
+            if not self.verify_q.empty():
+                gid, source, pre_badge = await self.verify_q.get()
+                self.gate_state[gate_name] = f"Verifying Group {gid}"
+                details = await self.client.get_group_v1(session, gid)
+                if is_claimable(details, min_m):
+                    badge = detect_division_type(details.get("name", ""), details.get("description", "")) or pre_badge
+                    if not only_divs or badge:
+                        icon = await self.client.get_icon(session, gid)
+                        posted = await post_claimable_alert(
+                            self.guild,
+                            details,
+                            source,
+                            badge or "Claimable Group",
+                            icon,
+                        )
+                        if posted:
+                            self.claimable_found += 1
+                            c["total_found"] = int(c.get("total_found", 0)) + 1
+                            seen = c.setdefault("seen_ids", [])
+                            if gid not in seen:
+                                seen.append(gid)
+                            c["seen_ids"] = seen[-1200:]
+                            c["total_checked"] = int(c.get("total_checked", 0)) + self.checked_count
+                            save_db()
+                self._inflight_ids.discard(gid)
+                await asyncio.sleep(0.30)
+                continue
+
+            # Priority 2: Spider allied divisions of military groups when verify queue is clear
+            if not self.ally_q.empty():
+                root_id = await self.ally_q.get()
+                self.gate_state[gate_name] = f"Spidering Allies of {root_id}"
+                allies = await self.client.get_allies(session, root_id)
+                ally_ids = [int(a.get("id", 0)) for a in allies if a.get("id")]
+                if ally_ids:
+                    rows = await self.client.batch_get_groups(session, ally_ids[:100])
+                    self.checked_count += len(rows)
+                    for row in rows:
+                        agid = int(row.get("id", 0))
+                        if row.get("owner") is None:
+                            self.unowned_spotted += 1
+                            ab = detect_division_type(row.get("name", ""), row.get("description", "")) or "Allied Military Division"
+                            self._queue_candidate(agid, f"Gate 6 (Ally of {root_id})", ab)
+                await asyncio.sleep(0.50)
+                continue
+
+            self.gate_state[gate_name] = "Standing by for candidates..."
+            await asyncio.sleep(1.0)
+
+    async def _telemetry_loop(self) -> None:
+        """Logs a compact 6-Gate progress pulse to the Logs channel every 15 minutes."""
+        while self.running:
+            await asyncio.sleep(900)
+            if not self.running:
+                break
+            c = gcfg(self.guild.id)
+            c["total_checked"] = max(int(c.get("total_checked", 0)), self.checked_count)
+            save_db()
+            mins = int((time.time() - self.started_at) // 60)
+            await send_log_entry(
+                self.guild,
+                "⚡ 6-Gate Turbo Heartbeat",
+                (
+                    f"⏱️ **Uptime:** `{mins}m` • 🚀 **Speed:** `{self.speed_per_min():,.0f} groups/min`\n"
+                    f"🔎 **Checked This Session:** `{self.checked_count:,}` • 🔓 **Unowned Spotted:** `{self.unowned_spotted:,}`\n"
+                    f"🪖 **Claimable Alerted:** `{self.claimable_found}` • ⏳ **429 Backoffs:** `{self.client.rate_hits}`"
+                ),
+                discord.Color.teal(),
+            )
+
+    async def run(self) -> None:
+        """Starts all 6 Gates + Telemetry concurrently inside a shared HTTP session."""
+        self.running = True
+        self.started_at = time.time()
+        connector = aiohttp.TCPConnector(limit=12)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            self.tasks = [
+                asyncio.create_task(self._search_gate(session, "Gate 1", 0)),
+                asyncio.create_task(self._search_gate(session, "Gate 2", 1)),
+                asyncio.create_task(self._id_batch_gate(session, "Gate 3", 0)),
+                asyncio.create_task(self._id_batch_gate(session, "Gate 4", 1)),
+                asyncio.create_task(self._id_batch_gate(session, "Gate 5", 2)),
+                asyncio.create_task(self._verify_and_ally_gate(session)),
+                asyncio.create_task(self._telemetry_loop()),
+            ]
+            try:
+                await asyncio.gather(*self.tasks)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self.running = False
+                for t in self.tasks:
+                    if not t.done():
+                        t.cancel()
+
+    def stop(self) -> None:
+        self.running = False
+        for t in self.tasks:
+            if not t.done():
+                t.cancel()
+
+
+# =====================================================================
+# 6. ONE-SHOT DIVISION SCAN & BOT CORE
+# =====================================================================
+async def run_division_scan(guild: discord.Guild, main_group_id: int, fallback_ch: discord.TextChannel = None) -> dict:
+    """Fast batch check of ALL allied divisions of a main Roblox Group ID."""
+    c = gcfg(guild.id)
+    min_m = int(c.get("min_members", 1))
+    seen = set(c.get("seen_ids", []))
+    found_list: list[str] = []
+    client = TurboRobloxClient()
+
+    async with aiohttp.ClientSession() as session:
+        allies = await client.get_allies(session, main_group_id)
+        ally_ids = [int(a.get("id", 0)) for a in allies if a.get("id")]
+        v2_rows = await client.batch_get_groups(session, ally_ids[:100])
+        for row in v2_rows:
+            if row.get("owner") is not None:
+                continue
+            gid = int(row.get("id", 0))
+            details = await client.get_group_v1(session, gid)
+            if is_claimable(details, min_m):
+                div_badge = detect_division_type(details.get("name", ""), details.get("description", "")) or "Allied Division"
+                icon = await client.get_icon(session, gid)
+                posted = await post_claimable_alert(
+                    guild,
+                    details,
+                    f"Division Scan of {main_group_id}",
+                    div_badge,
+                    icon,
+                    fallback_ch,
+                )
+                if posted:
+                    seen.add(gid)
+                    c["total_found"] = int(c.get("total_found", 0)) + 1
+                    found_list.append(f"`{details['name']}` — {div_badge} (`{gid}` • `{details.get('memberCount', 0)}` members)")
+
+    c["seen_ids"] = list(seen)[-1200:]
+    save_db()
+
+    log_txt = (
+        f"🏛️ **Main Group Checked:** `{main_group_id}`\n"
+        f"🤝 **Allied Divisions Checked:** `{len(allies)}`\n"
+        f"🪖 **Claimable Divisions Found:** `{len(found_list)}`"
+        + ("\n\n**Matches:**\n" + "\n".join(f"• {x}" for x in found_list[:15]) if found_list else "")
+    )
+    await send_log_entry(
+        guild,
+        f"🦅 Division Allies Scan — Group {main_group_id}",
+        log_txt,
+        discord.Color.brand_green() if found_list else discord.Color.gold(),
+    )
+    return {"allies": len(allies), "found": len(found_list)}
+
+
+class GroupFinderBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self._synced = False
+        self.engines: dict[int, SixGateEngine] = {}
+        self.engine_tasks: dict[int, asyncio.Task] = {}
+
+    async def setup_hook(self):
+        if not self._synced:
+            try:
+                await self.tree.sync()
+                self._synced = True
+            except Exception as e:
+                print(f"Sync notice: {e}")
+
+    def start_guild_gates(self, guild: discord.Guild) -> bool:
+        if guild.id in self.engines and self.engines[guild.id].running:
+            return False
+        eng = SixGateEngine(guild)
+        self.engines[guild.id] = eng
+        self.engine_tasks[guild.id] = asyncio.create_task(eng.run())
+        return True
+
+    def stop_guild_gates(self, guild_id: int) -> bool:
+        eng = self.engines.pop(guild_id, None)
+        task = self.engine_tasks.pop(guild_id, None)
+        if eng:
+            eng.stop()
+        if task and not task.done():
+            task.cancel()
+        return bool(eng)
+
+    async def on_ready(self):
+        global BOT_STATUS
+        BOT_STATUS = f"ONLINE as {self.user}"
+        print(f"✅ Roblox 6-Gate Military Division Finder ONLINE as {self.user}")
+        for gid_str, c in list(DB.items()):
+            if c.get("gates_enabled") and c.get("alert_ch"):
+                g = self.get_guild(int(gid_str))
+                if g:
+                    self.start_guild_gates(g)
+        try:
+            await self.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="6-Gate Division Radar ⚡"))
+        except Exception:
+            pass
+
+
+# =====================================================================
+# 7. SLASH COMMANDS
+# =====================================================================
+def reg_cmds(bot: GroupFinderBot):
+    @bot.tree.command(name="finder_setup", description="Set Alerts Channel, Logs Channel, Ping Role, Min Members & Division Filter")
+    async def s_setup(
+        i: discord.Interaction,
+        alerts_channel: discord.TextChannel,
+        logs_channel: discord.TextChannel,
+        ping_role: discord.Role = None,
+        min_members: int = 1,
+        only_military_divisions: bool = True,
+    ):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        c.update({
+            "alert_ch": alerts_channel.id,
+            "log_ch": logs_channel.id,
+            "ping_role": ping_role.id if ping_role else 0,
+            "min_members": max(0, min_members),
+            "only_divisions": only_military_divisions,
+        })
+        save_db()
+        await i.response.send_message(
+            f"✅ **6-Gate Military Division Finder Configured!**\n"
+            f"🚨 **Alerts Channel:** {alerts_channel.mention}\n"
+            f"📜 **Logs Channel:** {logs_channel.mention}\n"
+            f"🔔 **Ping Role:** {ping_role.mention if ping_role else '*None*'}\n"
+            f"🎖️ **Strict Military Divisions Only:** `{'ON 🟢' if only_military_divisions else 'OFF 🔴'}` • 👥 **Min Members:** `{c['min_members']}`\n\n"
+            f"👉 Run **`/start_6gates`** to launch all **6 Turbo Gates** or **`/scan_divisions group_id:35341277`**!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="start_6gates", description="Launch ALL 6 Parallel Turbo Gates (Deep Search + 100-ID Batch Sweepers + Ally Spider)!")
+    async def s_start6(i: discord.Interaction):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if not c.get("alert_ch"):
+            return await i.response.send_message("⚠️ Run `/finder_setup` first so the bot knows where to post alerts!", ephemeral=True)
+        c["gates_enabled"] = True
+        save_db()
+        started = bot.start_guild_gates(i.guild)
+        if not started:
+            return await i.response.send_message("⚡ **All 6 Gates are ALREADY running!** Use `/gates_status` to check live speed.", ephemeral=True)
+        await send_log_entry(i.guild, "⚡ 6-Gate Turbo Engine STARTED", f"Launched by {i.user.mention} • Division Filter: `{'ON 🟢' if c.get('only_divisions', True) else 'OFF 🔴'}`", discord.Color.brand_green())
+        await i.response.send_message(
+            "⚡ **6-GATE TURBO ENGINE LAUNCHED!**\n"
+            "• **Gate 1 & Gate 2:** Deep Multi-Page Military Division & Tag Search (`100 groups/page`)\n"
+            "• **Gate 3, Gate 4 & Gate 5:** 100-Group Batch Legacy ID Sweepers (`/v2/groups`)\n"
+            "• **Gate 6:** Live Verification, Ally/Division Spider & Instant Discord Alerts\n\n"
+            "📊 Use **`/gates_status`** anytime to watch live speed (groups/min) and hits!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="stop_6gates", description="Stop all 6 Turbo Gates")
+    async def s_stop6(i: discord.Interaction):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        gcfg(i.guild.id)["gates_enabled"] = False
+        save_db()
+        stopped = bot.stop_guild_gates(i.guild.id)
+        await i.response.send_message("🛑 **All 6 Turbo Gates stopped.**" if stopped else "ℹ️ 6-Gate Engine was not running.", ephemeral=True)
+
+    @bot.tree.command(name="gates_status", description="Live dashboard showing speed (groups/min), Gate 1-6 activity & claimable hits")
+    async def s_gstat(i: discord.Interaction):
+        c = gcfg(i.guild.id)
+        eng = bot.engines.get(i.guild.id)
+        if not eng or not eng.running:
+            return await i.response.send_message(
+                f"🔴 **6-Gate Engine is OFF.**\nLifetime Found: **`{c.get('total_found', 0)}`** • Run **`/start_6gates`** to start hunting!",
+                ephemeral=True,
+            )
+        mins = int((time.time() - eng.started_at) // 60)
+        lines = [f"• **{gname}:** `{state}`" for gname, state in eng.gate_state.items()]
+        emb = discord.Embed(
+            title="⚡ 6-GATE TURBO FINDER — LIVE STATUS",
+            description=(
+                f"🟢 **Status:** `RUNNING ({mins}m)` • 🚀 **Speed:** **`{eng.speed_per_min():,.0f} groups/min`**\n"
+                f"🔎 **Checked This Session:** `{eng.checked_count:,}` • 🔓 **Unowned Spotted:** `{eng.unowned_spotted:,}`\n"
+                f"🪖 **Claimable Alerted:** **`{eng.claimable_found}`** *(Lifetime: `{c.get('total_found', 0)}`)*\n"
+                f"🎖️ **Division-Only Filter:** `{'ON 🟢' if c.get('only_divisions', True) else 'OFF 🔴'}` • ⏳ **429 Backoffs:** `{eng.client.rate_hits}`\n\n"
+                + "\n".join(lines)
+            ),
+            color=discord.Color.brand_green(),
+            timestamp=discord.utils.utcnow(),
+        )
+        await i.response.send_message(embed=emb, ephemeral=True)
+
+    @bot.tree.command(name="load_military_divisions", description="Load all 20 Military Division searches (Military Police, Combat Team, Special Forces, etc.)!")
+    async def s_load_divs(i: discord.Interaction, acronym_prefix: str = ""):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        pfx = acronym_prefix.strip()
+        added = []
+        for div_name in MILITARY_DIVISION_TAGS:
+            query = f"{pfx} {div_name}".strip() if pfx else div_name
+            if query not in c["tags"] and len(c["tags"]) < MAX_TAGS:
+                c["tags"].append(query)
+                added.append(query)
+        c["only_divisions"] = True
+        save_db()
+        await i.response.send_message(
+            f"🪖 **Loaded `{len(added)}` Military Division searches** (`{len(c['tags'])}/{MAX_TAGS}` active):\n"
+            + ", ".join(f"`{x}`" for x in added[:20]),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="toggle_division_filter", description="ON = Military Divisions Only | OFF = ANY Claimable Group (Fastest Hits!)")
+    async def s_divfilter(i: discord.Interaction, only_military_divisions: bool):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        gcfg(i.guild.id)["only_divisions"] = only_military_divisions
+        save_db()
+        await i.response.send_message(
+            "🎖️ **Strict Military Division Filter:** "
+            + ("**ON 🟢** *(Alerts only Military Divisions)*" if only_military_divisions else "**OFF 🔴** *(Alerts ANY claimable Roblox group — fastest hits!)*"),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="add_tag_pack", description="Auto-add military styles ([TAG], TAG |, |TAG|, TAG Military Police, TAG Special Forces, etc.)!")
+    async def s_pack(i: discord.Interaction, acronym: str):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        variants = generate_tag_variants(acronym)
+        if not variants:
+            return await i.response.send_message("❌ Enter a valid tag like `JBA`, `BA`, or `USAR`.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        added = []
+        for v in variants:
+            if v not in c["tags"] and len(c["tags"]) < MAX_TAGS:
+                c["tags"].append(v)
+                added.append(v)
+        save_db()
+        await i.response.send_message(
+            f"✅ Added **`{len(added)}`** tag styles for **`{acronym.upper()}`**:\n" + ", ".join(f"`{x}`" for x in added),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="add_tag", description="Add a single custom search tag (e.g. Military Police, Combat Team, [JBA])")
+    async def s_addt(i: discord.Interaction, tag: str):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        clean = tag.strip()[:40]
+        c = gcfg(i.guild.id)
+        if len(c["tags"]) >= MAX_TAGS:
+            return await i.response.send_message(f"⚠️ Max `{MAX_TAGS}` tags reached! Use `/remove_tag` first.", ephemeral=True)
+        if clean not in c["tags"]:
+            c["tags"].append(clean)
+            save_db()
+        await i.response.send_message(f"✅ Added tag **`{clean}`** (`{len(c['tags'])}/{MAX_TAGS}`).", ephemeral=True)
+
+    @bot.tree.command(name="remove_tag", description="Remove a search tag (or type ALL to clear all tags)")
+    async def s_remt(i: discord.Interaction, tag: str):
+        if not 
